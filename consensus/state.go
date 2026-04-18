@@ -94,6 +94,9 @@ type State struct {
 	// privValidator pubkey, memoized for the duration of one block
 	// to avoid extra requests to HSM
 	privValidatorPubKey crypto.PubKey
+	// buffer future-round proposal data so round skips can reuse proposal context
+	// that arrived before we advanced locally.
+	futureProposalBuffers map[int32]*bufferedProposal
 
 	// state changes may be triggered by: msgs from peers,
 	// msgs from ourself, or by timeouts
@@ -135,6 +138,12 @@ type State struct {
 
 	// offline state sync height indicating to which height the node synced offline
 	offlineStateSyncHeight int64
+}
+
+type bufferedProposal struct {
+	proposal *types.Proposal
+	block    *types.Block
+	parts    *types.PartSet
 }
 
 // StateOption sets an optional parameter on the State.
@@ -732,6 +741,7 @@ func (cs *State) updateToState(state sm.State) {
 	cs.Proposal = nil
 	cs.ProposalBlock = nil
 	cs.ProposalBlockParts = nil
+	cs.futureProposalBuffers = make(map[int32]*bufferedProposal)
 	cs.LockedRound = -1
 	cs.LockedBlock = nil
 	cs.LockedBlockParts = nil
@@ -1111,6 +1121,16 @@ func (cs *State) enterNewRound(height int64, round int32) {
 		cs.Proposal = nil
 		cs.ProposalBlock = nil
 		cs.ProposalBlockParts = nil
+		if buf, ok := cs.futureProposalBuffers[round]; ok {
+			cs.Proposal = buf.proposal
+			cs.ProposalBlock = buf.block
+			cs.ProposalBlockParts = buf.parts
+		}
+		for bufferedRound := range cs.futureProposalBuffers {
+			if bufferedRound <= round {
+				delete(cs.futureProposalBuffers, bufferedRound)
+			}
+		}
 	}
 
 	logger.Debug("entering new round",
@@ -1188,6 +1208,11 @@ func (cs *State) enterPropose(height int64, round int32) {
 		// or else after timeoutPropose
 		if cs.isProposalComplete() {
 			cs.enterPrevote(height, cs.Round)
+			if blockID, ok := cs.Votes.Prevotes(cs.Round).TwoThirdsMajority(); ok &&
+				!blockID.IsZero() &&
+				cs.ProposalBlock.HashesTo(blockID.Hash) {
+				cs.enterPrecommit(height, cs.Round)
+			}
 		}
 	}()
 
@@ -1929,14 +1954,19 @@ func (cs *State) recordMetrics(height int64, block *types.Block) {
 //-----------------------------------------------------------------------------
 
 func (cs *State) defaultSetProposal(proposal *types.Proposal) error {
+	// Does not apply
+	if proposal.Height != cs.Height {
+		return nil
+	}
+	if proposal.Round > cs.Round {
+		return cs.defaultBufferFutureProposal(proposal)
+	}
+	if proposal.Round != cs.Round {
+		return nil
+	}
 	// Already have one
 	// TODO: possibly catch double proposals
 	if cs.Proposal != nil {
-		return nil
-	}
-
-	// Does not apply
-	if proposal.Height != cs.Height || proposal.Round != cs.Round {
 		return nil
 	}
 
@@ -1977,6 +2007,41 @@ func (cs *State) defaultSetProposal(proposal *types.Proposal) error {
 	return nil
 }
 
+func (cs *State) defaultBufferFutureProposal(proposal *types.Proposal) error {
+	if cs.futureProposalBuffers == nil {
+		cs.futureProposalBuffers = make(map[int32]*bufferedProposal)
+	}
+	if _, ok := cs.futureProposalBuffers[proposal.Round]; ok {
+		return nil
+	}
+	if proposal.POLRound < -1 ||
+		(proposal.POLRound >= 0 && proposal.POLRound >= proposal.Round) {
+		return ErrInvalidProposalPOLRound
+	}
+	maxBytes := cs.state.ConsensusParams.Block.MaxBytes
+	if maxBytes == -1 {
+		maxBytes = int64(types.MaxBlockSizeBytes)
+	}
+	if int64(proposal.BlockID.PartSetHeader.Total) > (maxBytes-1)/int64(types.BlockPartSizeBytes)+1 {
+		return ErrProposalTooManyParts
+	}
+	futureValidators := cs.Validators.CopyIncrementProposerPriority(cmtmath.SafeSubInt32(proposal.Round, cs.Round))
+	p := proposal.ToProto()
+	pubKey := futureValidators.GetProposer().PubKey
+	if !pubKey.VerifySignature(
+		types.ProposalSignBytes(cs.state.ChainID, p), proposal.Signature,
+	) {
+		return ErrInvalidProposalSignature
+	}
+	proposal.Signature = p.Signature
+	cs.futureProposalBuffers[proposal.Round] = &bufferedProposal{
+		proposal: proposal,
+		parts:    types.NewPartSetFromHeader(proposal.BlockID.PartSetHeader),
+	}
+	cs.Logger.Debug("buffered future proposal", "proposal_round", proposal.Round, "current_round", cs.Round)
+	return nil
+}
+
 // NOTE: block is not necessarily valid.
 // Asynchronously triggers either enterPrevote (before we timeout of propose) or tryFinalizeCommit,
 // once we have the full block.
@@ -1988,6 +2053,36 @@ func (cs *State) addProposalBlockPart(msg *BlockPartMessage, peerID p2p.ID) (add
 		cs.Logger.Debug("received block part from wrong height", "height", height, "round", round)
 		cs.metrics.BlockGossipPartsReceived.With("matches_current", "false").Add(1)
 		return false, nil
+	}
+	if round > cs.Round {
+		if buf, ok := cs.futureProposalBuffers[round]; ok && buf.parts != nil {
+			added, err = buf.parts.AddPart(part)
+			if err != nil {
+				if errors.Is(err, types.ErrPartSetInvalidProof) || errors.Is(err, types.ErrPartSetUnexpectedIndex) {
+					cs.metrics.BlockGossipPartsReceived.With("matches_current", "false").Add(1)
+				}
+				return added, err
+			}
+			if added && buf.parts.IsComplete() {
+				bz, err := io.ReadAll(buf.parts.GetReader())
+				if err != nil {
+					return added, err
+				}
+				pbb := new(cmtproto.Block)
+				err = proto.Unmarshal(bz, pbb)
+				if err != nil {
+					return added, err
+				}
+				block, err := types.BlockFromProto(pbb)
+				if err != nil {
+					return added, err
+				}
+				buf.block = block
+				cs.Logger.Debug("buffered future proposal block", "proposal_round", round, "height", height, "hash", block.Hash())
+			}
+			cs.metrics.BlockGossipPartsReceived.With("matches_current", "false").Add(1)
+			return false, err
+		}
 	}
 
 	// We're not expecting a block part.
